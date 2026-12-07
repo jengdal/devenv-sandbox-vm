@@ -34,9 +34,15 @@ type sandboxWorld struct {
 
 func newSandboxWorld(t *testing.T) *sandboxWorld {
 	t.Helper()
-	// The rules of the sandbox have the paths without symbolic links.
-	top, err := filepath.EvalSymlinks(t.TempDir())
+	// The world is in /private/tmp, not in t.TempDir(), because the path of a Unix socket
+	// has a limit of 104 bytes, and TMPDIR can be long (for example in a Nix build). The
+	// rules of the sandbox have the paths without symbolic links.
+	top, err := os.MkdirTemp("/private/tmp", "svm-test-")
 	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(top) })
+	if top, err = filepath.EvalSymlinks(top); err != nil {
 		t.Fatal(err)
 	}
 	w := &sandboxWorld{
@@ -235,18 +241,18 @@ func TestSandboxBehaviour(t *testing.T) {
 			port, proxy := w.freePort(), w.listener()
 			hv := w.unixListener("hv.sock")
 			return confinement{
-					egress: egressLocal(mustAtoi(w.t, proxy)), listen: port,
-					bindSockets: []string{w.dir + "/net.sock"}, connectSocketDirs: []string{filepath.Dir(hv)},
-				}, []check{
-					{"connect=" + proxy, true},
-					{"connect=" + w.listener(), false},
-					{"listen=" + port, true},
-					{"listen=" + w.freePort(), false},
-					{"unix-listen=" + w.dir + "/net.sock", true},
-					{"unix-listen=" + w.dir + "/ctl", false},
-					{"unix-connect=" + hv, true},
-					{"unix-connect=" + w.unixListener("ctl"), false},
-				}
+				egress: egressLocal(mustAtoi(w.t, proxy)), listen: port,
+				bindSockets: []string{w.dir + "/net.sock"}, connectSocketDirs: []string{filepath.Dir(hv)},
+			}, []check{
+				{"connect=" + proxy, true},
+				{"connect=" + w.listener(), false},
+				{"listen=" + port, true},
+				{"listen=" + w.freePort(), false},
+				{"unix-listen=" + w.dir + "/net.sock", true},
+				{"unix-listen=" + w.dir + "/ctl", false},
+				{"unix-connect=" + hv, true},
+				{"unix-connect=" + w.unixListener("ctl"), false},
+			}
 		}},
 		{"connect socket", func(w *sandboxWorld) (confinement, []check) {
 			sock := w.unixListener("one.sock")
@@ -344,12 +350,27 @@ func TestSandboxOddPaths(t *testing.T) {
 	}
 }
 
-// needSandbox skips a test where sandbox-exec does not work, for example in the build of
-// Nix: a program in a sandbox cannot create a second sandbox.
+// needSandbox skips a test where sandbox-exec does not work, for example in a Nix build:
+// a program in a sandbox cannot create a second sandbox. The check does not look at the
+// environment, because the environment does not tell whether a sandbox is possible. It
+// starts the probe in a real sandbox, as the tests do, because a check with a different
+// profile can work where the profiles of the tests do not.
 func needSandbox(t *testing.T) {
 	t.Helper()
-	if exec.Command(sandboxExecProgram, "-p", "(version 1)(allow default)", tool(t, "true")).Run() != nil {
-		t.Skip("sandbox-exec does not work here")
+	self, err := os.Executable()
+	if err == nil {
+		self, err = filepath.EvalSymlinks(self)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := newSandboxWorld(t)
+	cmd, err := confinedCommand(confinement{egress: egressNone, storePaths: w.storePaths}, self, "probe")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Skipf("sandbox-exec does not work here: %v\n%s", err, out)
 	}
 }
 
